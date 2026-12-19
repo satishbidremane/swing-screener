@@ -41,6 +41,8 @@ MAX_STALE_DAYS = 9         # skip stocks with no trading bar this week
 BATCH_SIZE = 100           # tickers downloaded per request
 MAX_FAIL_SHARE = 0.35      # stop without publishing if more than this share fails to download
 SPARK_WEEKS = 104          # weeks shown in each mini chart
+BT_MAX_HOLD_WEEKS = 16     # backtest: leave at the close of week 16 (about 4 months) if nothing else happened
+BT_MIN_TRADES = 5          # a stock with fewer past trades than this is marked "small sample"
 OUT_DIR = "docs"
 # =====================================================================
 
@@ -163,18 +165,25 @@ def fetch_weekly(symbols):
     return data
 
 
-def fetch_nifty_return():
-    """26-week return of the Nifty 50, used for relative strength. Returns None if unavailable."""
+def fetch_nifty_close():
+    """Weekly closes of the Nifty 50, used for relative strength now and in the backtest. None if unavailable."""
     try:
         import yfinance as yf
-        df = yf.download("^NSEI", period="2y", interval="1wk", auto_adjust=True, progress=False)
+        df = yf.download("^NSEI", period="max", interval="1wk", auto_adjust=True, progress=False)
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
-        c = df["Close"].dropna()
-        return float(c.iloc[-1] / c.iloc[-RS_WEEKS - 1] - 1)
+        c = _clean_index(df)["Close"].dropna().sort_index()
+        c = c[~c.index.duplicated(keep="last")]
+        return c if len(c) > RS_WEEKS + 1 else None
     except Exception as exc:
-        log(f"  Nifty return unavailable ({exc}); relative strength will score 0")
+        log(f"  Nifty data unavailable ({exc}); relative strength will score 0")
         return None
+
+
+def nifty_return(close):
+    if close is None or len(close) <= RS_WEEKS:
+        return None
+    return float(close.iloc[-1] / close.iloc[-RS_WEEKS - 1] - 1)
 
 
 # ---------------------------------------------------------------------
@@ -192,6 +201,21 @@ def trailing_true(series):
 
 def clamp(x, lo, hi):
     return max(lo, min(hi, x))
+
+
+def vol_points(vol_ratio):
+    return 0.0 if np.isnan(vol_ratio) else 20.0 * clamp(vol_ratio, 0.0, 2.0) / 2.0
+
+
+def rs_points(rs):
+    return 0.0 if np.isnan(rs) else 25.0 * clamp((rs + 0.10) / 0.30, 0.0, 1.0)
+
+
+def score_ema(dist, vol_ratio, rs, slope8, share_below):
+    """Score of a 200 EMA reclaim, 0 to 100. Used for today's list and for the backtest."""
+    prox = 40.0 * (1 - dist / EMA_BAND_MAX)
+    structure = (8.0 if slope8 >= 0 else 0.0) + (7.0 if share_below >= 0.5 else 0.0)
+    return round(prox + vol_points(vol_ratio) + rs_points(rs) + structure)
 
 
 def analyze(symbol, name, df, nifty_ret, today):
@@ -246,8 +270,8 @@ def analyze(symbol, name, df, nifty_ret, today):
     window = above.iloc[max(0, n - weeks_above - 52): n - weeks_above]
     share_below = float((~window).mean()) if len(window) else 0.0
 
-    vol_pts = 0.0 if np.isnan(vol_ratio) else 20.0 * clamp(vol_ratio, 0.0, 2.0) / 2.0
-    rs_pts = 0.0 if np.isnan(rs) else 25.0 * clamp((rs + 0.10) / 0.30, 0.0, 1.0)
+    vol_pts = vol_points(vol_ratio)
+    rs_pts = rs_points(rs)
 
     spark = [round(float(x), 2) for x in c.tail(SPARK_WEEKS)]
     spark_ema = [round(float(x), 2) for x in ema.tail(SPARK_WEEKS)]
@@ -261,16 +285,132 @@ def analyze(symbol, name, df, nifty_ret, today):
     }
     rows = []
     if ema_flag:
-        prox = 40.0 * (1 - dist_ema / EMA_BAND_MAX)
-        structure = (8.0 if slope8 >= 0 else 0.0) + (7.0 if share_below >= 0.5 else 0.0)
         rows.append(dict(common, setup=EMA_SETUP, dist=dist_ema,
-                         score=round(prox + vol_pts + rs_pts + structure)))
+                         score=score_ema(dist_ema, vol_ratio, rs, slope8, share_below)))
     if ath_flag:
         prox = 40.0 * (1 - clamp(-dist_ath, 0.0, ATH_WITHIN) / ATH_WITHIN)
         structure = 15.0 * (1 - base_range / BASE_MAX_RANGE)
         rows.append(dict(common, setup=ATH_SETUP, dist=dist_ath,
                          score=round(prox + vol_pts + rs_pts + structure)))
     return rows, "flagged"
+
+
+# ---------------------------------------------------------------------
+# 3b. Backtest: replay the 200 EMA reclaim rule on each stock's own history
+# ---------------------------------------------------------------------
+def simulate_trade(o, h, l, c, t, stop):
+    """One trade. The signal is the close of week t and we buy at the open of week t+1.
+    Half is sold at 1:1 and the stop for the rest moves up to the entry price. The rest leaves at 1:2,
+    at the entry price, or at the close of week t+BT_MAX_HOLD_WEEKS. When a single weekly bar could have
+    hit both the stop and a target, we assume the worse thing happened first.
+    Returns None when the data ends before the trade is finished."""
+    n = len(c)
+    if t + 1 >= n:
+        return None
+    entry = float(o[t + 1])
+    risk = entry - stop
+    if not (stop > 0 and risk > 0):
+        return None
+    t1, t2 = entry + risk, entry + 2 * risk
+    half = False
+    realised = 0.0
+    last = t + BT_MAX_HOLD_WEEKS
+
+    def done(j, kind, r):
+        return {"entry_idx": t + 1, "exit_idx": j, "weeks": j - t, "r": float(r),
+                "outcome": kind, "reached_1to1": half}
+
+    for j in range(t + 1, min(last, n - 1) + 1):
+        op, hi, lo, cl = float(o[j]), float(h[j]), float(l[j]), float(c[j])
+        if not half:
+            if op <= stop:
+                return done(j, "stop", (op - entry) / risk)
+            if lo <= stop:
+                return done(j, "stop", -1.0)
+            if hi >= t1:
+                half = True
+                realised = 0.5
+                if lo <= entry:
+                    return done(j, "breakeven", realised)
+                if hi >= t2:
+                    return done(j, "target", realised + 0.5 * 2.0)
+        else:
+            if op <= entry:
+                return done(j, "breakeven", realised + 0.5 * (op - entry) / risk)
+            if lo <= entry:
+                return done(j, "breakeven", realised)
+            if hi >= t2:
+                return done(j, "target", realised + 0.5 * 2.0)
+        if j == last:
+            pos = 0.5 if half else 1.0
+            return done(j, "time", realised + pos * (cl - entry) / risk)
+    return None
+
+
+def history_trades(df, nifty_close):
+    """Every past 200 EMA reclaim signal on this stock, with the result of trading it. One trade at a time."""
+    df = df.dropna(subset=["Close"])
+    df = df[df["Close"] > 0]
+    n = len(df)
+    if n < MIN_WEEKS + 2:
+        return []
+    cs, hs, ls = df["Close"], df["High"], df["Low"]
+    vs = df["Volume"].fillna(0)
+    o, h, l, c = (df[k].to_numpy(dtype=float) for k in ("Open", "High", "Low", "Close"))
+    ema = cs.ewm(span=EMA_SPAN, adjust=False).mean()
+    dist = (cs / ema - 1).to_numpy()
+    prev_c = cs.shift(1)
+    true_range = pd.concat([hs - ls, (hs - prev_c).abs(), (ls - prev_c).abs()], axis=1).max(axis=1)
+    atr = true_range.rolling(ATR_WEEKS).mean().to_numpy()
+    vol_ratio = (vs / vs.shift(1).rolling(BASE_WEEKS).mean().replace(0, np.nan)).to_numpy()
+    ret = cs / cs.shift(RS_WEEKS) - 1
+    if nifty_close is not None and len(nifty_close):
+        nc = nifty_close.reindex(df.index, method="ffill")
+        rs = (ret - (nc / nc.shift(RS_WEEKS) - 1)).to_numpy()
+    else:
+        rs = np.full(n, np.nan)
+    slope8 = (ema / ema.shift(8) - 1).to_numpy()
+    above = cs > ema
+    streak = above.groupby((~above).cumsum()).cumsum().to_numpy()
+    above_arr = above.to_numpy()
+
+    trades = []
+    next_free = MIN_WEEKS - 1
+    for t in range(MIN_WEEKS - 1, n - 1):
+        if t < next_free:
+            continue
+        if not (EMA_BAND_MIN <= dist[t] <= EMA_BAND_MAX) or np.isnan(atr[t]):
+            continue
+        res = simulate_trade(o, h, l, c, t, float(c[t] - ATR_MULT * atr[t]))
+        if res is None:
+            continue
+        w = int(streak[t])
+        window = above_arr[max(0, t + 1 - w - 52): t + 1 - w]
+        share_below = float((~window).mean()) if len(window) else 0.0
+        res["score"] = score_ema(float(dist[t]), float(vol_ratio[t]), float(rs[t]), float(slope8[t]), share_below)
+        res["date"] = df.index[t]
+        trades.append(res)
+        next_free = res["exit_idx"] + 1
+    return trades
+
+
+def summarize(trades):
+    n = len(trades)
+    if n == 0:
+        return {"n": 0}
+    r = np.array([t["r"] for t in trades], dtype=float)
+    gains, losses = r[r > 0].sum(), -r[r < 0].sum()
+    return {
+        "n": n,
+        "win": float((r > 0).mean()),
+        "avg_r": float(r.mean()),
+        "median_r": float(np.median(r)),
+        "pf": float(gains / losses) if losses > 0 else float("inf"),
+        "reach1": float(np.mean([t["reached_1to1"] for t in trades])),
+        "reach2": float(np.mean([t["outcome"] == "target" for t in trades])),
+        "stopped": float(np.mean([t["outcome"] == "stop" for t in trades])),
+        "weeks": float(np.mean([t["weeks"] for t in trades])),
+    }
 
 
 # ---------------------------------------------------------------------
@@ -304,6 +444,21 @@ def sparkline(row):
             f'<polyline class="sp-px" points="{pts(closes)}"/></svg>')
 
 
+def fr(x):
+    return f"{x:+.2f}R".replace("-", "\u2212")
+
+
+def history_cell(r):
+    h = r.get("hist")
+    if h is None:
+        return '<span class="ph">not tested</span>'
+    if h["n"] == 0:
+        return '<span class="ph">no past signals</span>'
+    small = '<span class="chip w">small sample</span>' if h["n"] < BT_MIN_TRADES else ""
+    return (f'<span class="num">{h["n"]} trade{"" if h["n"] == 1 else "s"}</span>'
+            f'<small>{h["win"] * 100:.0f}% win, avg {fr(h["avg_r"])}</small>{small}')
+
+
 def row_html(rank, r):
     sym = r["symbol"]
     link = "https://in.tradingview.com/chart/?interval=W&symbol=" + quote("NSE:" + sym, safe="")
@@ -319,6 +474,7 @@ def row_html(rank, r):
     rs = "n/a" if np.isnan(r["rs"]) else f'{r["rs"] * 100:+.0f}%'.replace("-", "\u2212")
     rs_cls = "" if np.isnan(r["rs"]) else ("gain" if r["rs"] >= 0 else "loss")
     slug = "ema" if r["setup"] == EMA_SETUP else "ath"
+    hist = history_cell(r)
     return f"""<tr data-setup="{slug}">
 <td class="num ph nox" data-label="Rank">{rank}</td>
 <td class="co" data-label="Stock"><a class="nm" href="{link}" target="_blank" rel="noopener noreferrer">{escape(sym)}</a>
@@ -330,6 +486,7 @@ def row_html(rank, r):
 <td class="num r" data-label="Liquidity">\u20b9{r["traded_cr"]:.1f} Cr/day</td>
 <td class="plan" data-label="Risk plan"><div class="pb"><div><span>Stop</span><b>{money(r["stop"])}</b><i class="loss">\u2212{r["risk_pct"] * 100:.1f}%</i></div>
 <div><span>1:1</span><b>{money(r["t1"])}</b></div><div><span>1:2</span><b>{money(r["t2"])}</b></div></div></td>
+<td data-label="Past signals">{hist}</td>
 <td data-label="2 year chart">{sparkline(r)}</td></tr>"""
 
 
@@ -360,7 +517,7 @@ h1{font:700 26px/1.15 var(--f-head);letter-spacing:-.015em;margin:0}
 .bar button.on{background:var(--ink);border-color:var(--ink);color:var(--bg)}
 .bar .count{margin-left:auto;font-size:12px;color:var(--ink3)}
 .tw{border:1px solid var(--line);border-radius:8px;background:var(--surface);overflow-x:auto}
-table{border-collapse:collapse;width:100%;min-width:1080px}
+table{border-collapse:collapse;width:100%;min-width:1240px}
 th{font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:var(--ink3);text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);background:var(--surface2);white-space:nowrap}
 td{padding:12px;border-bottom:1px solid var(--line);vertical-align:top}
 tr:last-child td{border-bottom:0}
@@ -387,6 +544,8 @@ td small{display:block;font:12px var(--f-body);color:var(--ink3)}
 .how{margin-top:22px;color:var(--ink2);font-size:13px;max-width:90ch}
 .how h2{font:700 16px var(--f-head);margin:0 0 6px;color:var(--ink)}
 .how p{margin:0 0 8px}
+.bt{margin-top:30px}.bt h2{font:700 20px var(--f-head);margin:0}.bt .tw{margin-top:14px}.tw table.small{min-width:0}
+.chip.w{background:var(--warn-soft);color:var(--warn)}
 [hidden]{display:none!important}
 @media (max-width:820px){
  .tw{border:0;background:none;overflow:visible}
@@ -411,6 +570,7 @@ td small{display:block;font:12px var(--f-body);color:var(--ink3)}
 <button type="button" class="on" data-f="all">All</button><button type="button" data-f="ema">200 EMA reclaim</button><button type="button" data-f="ath">ATH breakout</button>
 <span class="count" id="count"></span></div>
 __BODY__
+__BACKTEST__
 <section class="how"><h2>How to read this</h2>
 <p><b>Score (0 to 100)</b> adds up how close the price is to the trigger (40), volume this week against the last 10 weeks (20), strength against the Nifty 50 over 26 weeks (25), and structure (15): a rising EMA after months below it, or a tight base.</p>
 <p><b>Risk plan</b> is a starting point only. Stop is 2 weekly ATRs below the last close. 1:1 and 1:2 are the levels where that risk is repaid once and twice, which fits selling half at 1:1 and letting the rest run.</p>
@@ -424,12 +584,72 @@ btns.forEach(function(b){b.addEventListener('click',function(){apply(b.getAttrib
 </script></body></html>"""
 
 
-def build_page(rows, meta, today):
+SCORE_BUCKETS = [("70 and above", 70, 101), ("55 to 69", 55, 70), ("Under 55", 0, 55)]
+
+
+def backtest_html(all_trades):
+    s = summarize(all_trades)
+    if s["n"] == 0:
+        return ('<section class="bt"><h2>Backtest report card</h2>'
+                '<p class="lede">No past signals were found to replay yet.</p></section>')
+
+    def pct(x):
+        return f"{x * 100:.0f}%"
+
+    stocks = len({t["symbol"] for t in all_trades})
+    tiles = [
+        ("Trades replayed", f'{s["n"]:,}', f"across {stocks:,} stocks"),
+        ("Win rate", pct(s["win"]), "trades that ended in profit"),
+        ("Average R", fr(s["avg_r"]), f'median {fr(s["median_r"])}'),
+        ("Reached 1:1", pct(s["reach1"]), "half sold, stop moved to entry"),
+        ("Reached 1:2", pct(s["reach2"]), "the rest sold at full target"),
+        ("Average hold", f'{s["weeks"]:.0f} weeks', f'{pct(s["stopped"])} stopped out'),
+    ]
+    band = "".join(f'<div><div class="k">{k}</div><div class="v">{v}</div><div class="sub">{sub}</div></div>'
+                   for k, v, sub in tiles)
+    labels = ["Trades", "Win rate", "Average R", "Reached 1:2"]
+    body, buckets = "", []
+    for name, lo, hi in SCORE_BUCKETS:
+        b = summarize([t for t in all_trades if lo <= t["score"] < hi])
+        buckets.append(b)
+        vals = (["0", "\u2013", "\u2013", "\u2013"] if b["n"] == 0
+                else [f'{b["n"]:,}', pct(b["win"]), fr(b["avg_r"]), pct(b["reach2"])])
+        cells = "".join(f'<td class="num r" data-label="{lab}">{val}</td>' for lab, val in zip(labels, vals))
+        body += f'<tr><td data-label="Score at signal"><b>{name}</b></td>{cells}</tr>'
+    top, low_b = buckets[0], buckets[2]
+    if top["n"] >= 30 and low_b["n"] >= 30:
+        if top["avg_r"] > low_b["avg_r"] + 0.05:
+            verdict = (f'Signals scoring 70 and above averaged {fr(top["avg_r"])} per trade, against '
+                       f'{fr(low_b["avg_r"])} for scores under 55. In this history a higher score went with better results.')
+        else:
+            verdict = (f'Signals scoring 70 and above averaged {fr(top["avg_r"])} per trade, against '
+                       f'{fr(low_b["avg_r"])} for scores under 55. A higher score did not clearly do better here, '
+                       'so use the score to sort the list, not as a promise of accuracy.')
+    else:
+        verdict = "Some score groups have too few trades to say whether a higher score does better."
+    return (
+        '<section class="bt"><h2>Backtest report card: 200 EMA reclaim</h2>'
+        '<p class="lede">Every past week when a stock on today\'s list met the same rule, replayed with your exit plan.</p>'
+        f'<section class="band">{band}</section>'
+        '<div class="tw"><table class="small"><thead><tr><th>Score at signal</th><th class="r">Trades</th>'
+        '<th class="r">Win rate</th><th class="r">Average R</th><th class="r">Reached 1:2</th></tr></thead>'
+        f'<tbody>{body}</tbody></table></div>'
+        f'<div class="how"><p><b>{verdict}</b></p>'
+        f'<p><b>How trades are replayed:</b> buy at the open of the week after the signal. Stop is 2 weekly ATRs below the '
+        f'signal close. Sell half at 1:1 and move the stop to the entry price. The rest leaves at 1:2, back at entry, or '
+        f'after {BT_MAX_HOLD_WEEKS} weeks. One trade at a time per stock. When a weekly bar could have hit both the stop and a '
+        f'target, the stop is assumed. R means profit divided by the risk taken, so +1R is one risk unit won.</p>'
+        '<p><b>Read with care:</b> only stocks listed today are tested, so companies that failed or were delisted are missing '
+        'and the results look better than real life. Brokerage, taxes and slippage are not included. '
+        'Past results do not promise future ones.</p></div></section>')
+
+
+def build_page(rows, meta, today, all_trades):
     rows = sorted(rows, key=lambda r: (-r["score"], r["symbol"]))
     if rows:
         body = ('<div class="tw"><table><thead><tr><th>#</th><th>Stock</th><th class="r">Score</th>'
                 '<th class="r">Close</th><th class="r">Volume</th><th class="r">Vs Nifty 26w</th>'
-                '<th class="r">Liquidity</th><th>Risk plan</th><th>2 year chart</th></tr></thead><tbody>'
+                '<th class="r">Liquidity</th><th>Risk plan</th><th>Past signals</th><th>2 year chart</th></tr></thead><tbody>'
                 + "".join(row_html(i + 1, r) for i, r in enumerate(rows)) + "</tbody></table></div>")
     else:
         body = '<div class="tw"><div class="empty">Nothing matched this week. That is normal in some markets.</div></div>'
@@ -442,7 +662,7 @@ def build_page(rows, meta, today):
     html = PAGE
     for key, val in {
         "__WEEK__": week_end.strftime("%d %b %Y"), "__WHEN__": when, "__SCANNED__": f'{meta["scanned"]:,}',
-        "__PASSED__": f'{meta["passed"]:,}', "__N_EMA__": str(n_ema), "__N_ATH__": str(n_ath), "__BODY__": body,
+        "__PASSED__": f'{meta["passed"]:,}', "__N_EMA__": str(n_ema), "__N_ATH__": str(n_ath), "__BODY__": body, "__BACKTEST__": backtest_html(all_trades),
         "__MINW__": str(MIN_WEEKS), "__LIQ__": f"{MIN_TRADED_VALUE / 1e7:.0f}", "__PRICE__": f"{MIN_PRICE:.0f}",
         "__DROPPED__": dropped,
     }.items():
@@ -450,13 +670,17 @@ def build_page(rows, meta, today):
     return html
 
 
-def write_outputs(rows, meta, today):
+def write_outputs(rows, meta, today, all_trades):
     os.makedirs(OUT_DIR, exist_ok=True)
     with open(os.path.join(OUT_DIR, "index.html"), "w", encoding="utf-8") as fh:
-        fh.write(build_page(rows, meta, today))
+        fh.write(build_page(rows, meta, today, all_trades))
     cols = ["symbol", "name", "setup", "score", "close", "dist", "ema", "ath", "vol_ratio", "rs",
             "traded_cr", "stop", "t1", "t2", "risk_pct"]
     table = pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame(columns=cols)
+    hist = [r.get("hist") or {} for r in rows]
+    table["past_trades"] = [h.get("n") for h in hist]
+    table["past_win_rate"] = [h.get("win") for h in hist]
+    table["past_avg_r"] = [h.get("avg_r") for h in hist]
     table = table.sort_values(["score", "symbol"], ascending=[False, True]).round(4)
     table.to_csv(os.path.join(OUT_DIR, "results.csv"), index=False)
 
@@ -464,10 +688,11 @@ def write_outputs(rows, meta, today):
 # ---------------------------------------------------------------------
 # 5. Put it together
 # ---------------------------------------------------------------------
-def run_scan(universe, data, nifty_ret, today):
+def run_scan(universe, data, nifty_close, today):
+    nifty_ret = nifty_return(nifty_close)
     meta = {"scanned": len(universe), "no_data": 0, "short_history": 0, "stale": 0,
             "penny": 0, "illiquid": 0, "no_setup": 0, "flagged": 0, "passed": 0}
-    rows = []
+    rows, all_trades = [], []
     for symbol, name in zip(universe["symbol"], universe["name"]):
         df = data.get(symbol)
         if df is None:
@@ -475,9 +700,18 @@ def run_scan(universe, data, nifty_ret, today):
             continue
         found, reason = analyze(symbol, name, df, nifty_ret, today)
         meta[reason] = meta.get(reason, 0) + 1
+        if reason in ("no_setup", "flagged"):
+            trades = history_trades(df, nifty_close)
+            for t in trades:
+                t["symbol"] = symbol
+            all_trades.extend(trades)
+            stat = summarize(trades)
+            for r in found:
+                if r["setup"] == EMA_SETUP:
+                    r["hist"] = stat
         rows.extend(found)
     meta["passed"] = meta["no_setup"] + meta["flagged"]
-    return rows, meta
+    return rows, meta, all_trades
 
 
 def main():
@@ -490,11 +724,11 @@ def main():
     if missing > MAX_FAIL_SHARE:
         raise SystemExit(f"Only {len(data)} of {len(universe)} stocks downloaded ({missing:.0%} failed). "
                          "Yahoo Finance is probably limiting requests. Nothing was published; run it again later.")
-    nifty_ret = fetch_nifty_return()
-    rows, meta = run_scan(universe, data, nifty_ret, today)
-    write_outputs(rows, meta, today)
+    nifty_close = fetch_nifty_close()
+    rows, meta, all_trades = run_scan(universe, data, nifty_close, today)
+    write_outputs(rows, meta, today, all_trades)
     log(f"Done in {(time.time() - started) / 60:.1f} min. {meta['flagged']} stocks flagged, "
-        f"{len(rows)} setups. Dropped: {meta}")
+        f"{len(rows)} setups, {len(all_trades)} past trades replayed. Dropped: {meta}")
 
 
 if __name__ == "__main__":
