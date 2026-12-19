@@ -1,0 +1,30 @@
+name: Weekly screener
+
+on:
+  schedule:
+    - cron: "30 4 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install libraries
+        run: pip install -r requirements.txt
+      - name: Run the scan
+        run: python screener.py
+      - name: Save the results
+        run: |
+          git config user.name "screener-bot"
+          git config user.email "screener-bot@users.noreply.github.com"
+          git add docs
+          git diff --cached --quiet || git commit -m "Weekly scan $(date -u +%F)"
+          git push
