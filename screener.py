@@ -56,12 +56,14 @@ RES_PIVOT = 4              # a resistance is a swing high: the highest week of 4
 RES_LOOKBACK = 156         # resistance levels are searched in the last 156 weeks (3 years)
 MIN_RR_RESISTANCE = 1.5    # the target is the nearest resistance that pays at least 1.5x the risk (closer ones are skipped)
 FALLBACK_RR = 2.0          # otherwise the target is 1:2
+WATCH_BELOW = 0.05          # "watching" list: close at most 5% under the EMA (and at most CONF_MAX_ABOVE over it)
 LOG_ROWS = 30              # trades listed on the report page (all of them go to backtest_trades.csv)
 OUT_DIR = "docs"
 # =====================================================================
 
 EMA_SETUP = "200 EMA reclaim"
 ATH_SETUP = "ATH breakout"
+WATCH_SETUP = "200 EMA watch"
 
 UNIVERSE_SOURCES = [
     ("NSE equity list", "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"),
@@ -158,7 +160,7 @@ def fetch_weekly(symbols):
         raw = None
         for attempt in range(3):
             try:
-                raw = yf.download(batch, period="max", interval="1wk", auto_adjust=True,
+                raw = yf.download(batch, period="max", interval="1wk", auto_adjust=False,
                                   group_by="ticker", threads=True, progress=False)
                 if raw is not None and len(raw) > 0:
                     break
@@ -183,7 +185,7 @@ def fetch_nifty_close():
     """Weekly closes of the Nifty 50, used for relative strength now and in the backtest. None if unavailable."""
     try:
         import yfinance as yf
-        df = yf.download("^NSEI", period="max", interval="1wk", auto_adjust=True, progress=False)
+        df = yf.download("^NSEI", period="max", interval="1wk", auto_adjust=False, progress=False)
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
         c = _clean_index(df)["Close"].dropna().sort_index()
@@ -340,18 +342,20 @@ def simulate_breakout(o, h, l, c, j, entry, stop, target):
 
 
 def replay(p):
-    """Walks through a stock's weekly history and returns (trades, waiting).
+    """Walks through a stock's weekly history and returns (trades, waiting, in_trade).
 
     Week t closes as a confirmation candle. In any of the next TRIGGER_WEEKS weeks, the first time the price trades
     above its high we buy, at that high, or at the open if the week opens above it. The setup is cancelled if a
     week closes below the 200 EMA first. While one confirmation candle is waiting, later bullish candles are not
     counted as new ones. Trades are one at a time. The stop is the confirmation close minus ATR_MULT weekly ATRs.
     `waiting` is the confirmation candle (a bar index) that is still waiting for its breakout after the last
-    bar, or None. A trade that is still open at the end of the data is not returned."""
+    bar, or None. `in_trade` is True when a trade entered and is still open at the end of the data;
+    that trade is not in `trades`."""
     n = p["n"]
     o, h, l, c, ema, atr, conf = (p[k] for k in ("o", "h", "l", "c", "ema", "atr", "conf"))
     idx = p["index"]
     trades, pending = [], []
+    in_trade = False
     j = MIN_WEEKS - 1
     while j < n:
         pending = [t for t in pending if j <= t + TRIGGER_WEEKS and c[j - 1] >= ema[j - 1]]
@@ -365,6 +369,7 @@ def replay(p):
                 sim = simulate_breakout(o, h, l, c, j, entry, stop, target)
                 if sim is None:
                     pending = []
+                    in_trade = True
                     break
                 risk = entry - stop
                 if sim["outcome"] == "stop":
@@ -389,7 +394,7 @@ def replay(p):
             pending.append(j)
         j += 1
     waiting = [t for t in pending if n <= t + TRIGGER_WEEKS and c[n - 1] >= ema[n - 1]]
-    return trades, (waiting[0] if waiting else None)
+    return trades, (waiting[0] if waiting else None), in_trade
 
 
 def history_trades(df, nifty_close):
@@ -418,7 +423,9 @@ def analyze(symbol, name, df, nifty_close, today):
 
     # 200 EMA setup: a confirmation candle that is still waiting for its breakout
     plan = None
-    t = replay(p)[1] if n >= MIN_WEEKS + 2 else None
+    t, in_trade = None, False
+    if n >= MIN_WEEKS + 2:
+        _, t, in_trade = replay(p)
     if t is not None:
         trigger = float(h[t])
         stop_e = float(c[t] - ATR_MULT * p["atr"][t])
@@ -436,7 +443,13 @@ def analyze(symbol, name, df, nifty_close, today):
     base_range = (base_high - base_low) / base_high
     ath_flag = dist_ath >= -ATH_WITHIN and base_range <= BASE_MAX_RANGE
 
-    if plan is None and not ath_flag:
+    # watching: around the 200 EMA, but no confirmation candle waiting yet
+    ema_last = float(p["ema"][-1])
+    touches = int(p["touch"][-ZONE_LOOKBACK:].sum())
+    dist_now = close / ema_last - 1
+    watch = (plan is None and not in_trade and touches >= ZONE_MIN_BARS
+             and -WATCH_BELOW <= dist_now <= CONF_MAX_ABOVE)
+    if plan is None and not ath_flag and not watch:
         return [], "no_setup"
 
     base = {
@@ -468,7 +481,11 @@ def analyze(symbol, name, df, nifty_close, today):
             vol_ratio=vol_ratio, rs=rs, slope8=float(p["slope8"][-1]), signal_date=p["index"][-1], weeks_ago=0,
             trigger=close, stop=stop, risk_pct=risk / close, t1=close + risk, t2=close + 2 * risk,
             resistance=float("nan"), target=close + 2 * risk, target_basis="1:2", plan_rr=2.0))
-    return rows, "flagged"
+    if watch:
+        rows.append(dict(
+            base, setup=WATCH_SETUP, dist=dist_now, touches=touches, score=0,
+            vol_ratio=float(p["vol_ratio"][-1]), rs=float(p["rs"][-1])))
+    return rows, ("flagged" if (plan is not None or ath_flag) else "watching")
 
 
 def summarize(trades):
@@ -656,15 +673,18 @@ td small{display:block;font:12px var(--f-body);color:var(--ink3);white-space:nor
 <div><div class="k">Stocks scanned</div><div class="v">__SCANNED__</div><div class="sub">__PASSED__ passed the filters</div></div>
 <div><div class="k">200 EMA reclaim</div><div class="v">__N_EMA__</div><div class="sub">confirmed, waiting for the breakout</div></div>
 <div><div class="k">ATH breakout</div><div class="v">__N_ATH__</div><div class="sub">within 3% of the high</div></div>
+<div><div class="k">Watching</div><div class="v">__N_WATCH__</div><div class="sub">around the EMA, no candle yet</div></div>
 </section>
 <div class="bar" role="group" aria-label="Filter by setup">
 <button type="button" class="on" data-f="all">All</button><button type="button" data-f="ema">200 EMA reclaim</button><button type="button" data-f="ath">ATH breakout</button>
 <span class="count" id="count"></span></div>
 __BODY__
+__WATCH__
 __BACKTEST__
 <section class="how"><h2>How to read this</h2>
 <p><b>Score (0 to 100)</b> adds up how close the price is to the trigger (40; for the 200 EMA setup, how close the confirmation candle closed to the EMA), volume that week against the last 10 weeks (20), strength against the Nifty 50 over 26 weeks (25), and structure (15): a rising EMA after months below it, or a tight base.</p>
 <p><b>200 EMA trade plan:</b> the price touched or traded around the weekly 200 EMA, then a bullish candle closed above it. Buy only when the price trades above that candle's high (the Buy level). The stop is 2 weekly ATRs below the candle's close. The target is the nearest resistance above the entry that pays at least __MINRR__ times the risk (closer swing highs are skipped), otherwise 1:__FALLRR__. The setup is dropped if no breakout comes within __TRIGW__ weeks or a week closes below the EMA first.</p>
+<p><b>Watching</b> lists stocks that touched or traded around the weekly 200 EMA in at least __ZMIN__ of the last __ZLOOK__ weeks and close within __WB__% under or __CM__% over it, with no confirmation candle waiting. They are not buys. Wait for a bullish candle to close above the EMA, then buy above its high.</p>
 <p><b>ATH plan</b> is a starting point only. Stop is 2 weekly ATRs below the last close. 1:1 and 1:2 are the levels where that risk is repaid once and twice.</p>
 <p><b>Filters:</b> at least __MINW__ weekly bars, median traded value of \u20b9__LIQ__ Cr a day, price above \u20b9__PRICE__. Dropped: __DROPPED__.</p></section>
 </main>
@@ -788,8 +808,38 @@ def backtest_html(all_trades):
         'Weekly bars cannot show what happened first inside a week. Past results do not promise future ones.</p></div></section>')
 
 
+def watch_html(rows):
+    if not rows:
+        return ""
+    body = ""
+    for r in sorted(rows, key=lambda r: abs(r["dist"])):
+        sym = r["symbol"]
+        link = "https://in.tradingview.com/chart/?interval=W&symbol=" + quote("NSE:" + sym, safe="")
+        side = f'{r["dist"] * 100:+.1f}%'.replace("-", "\u2212")
+        cls = "gain" if r["dist"] >= 0 else "loss"
+        body += (
+            f'<tr><td class="co" data-label="Stock"><a class="nm" href="{link}" target="_blank" rel="noopener noreferrer">{escape(sym)}</a>'
+            f'<div class="sub">{escape(r["name"])}</div></td>'
+            f'<td class="num r" data-label="Close">{money(r["close"])}</td>'
+            f'<td class="num r" data-label="200 EMA">{money(r["ema"])}</td>'
+            f'<td class="num r {cls}" data-label="Close vs EMA">{side}</td>'
+            f'<td class="num r" data-label="Weeks near the EMA">{r["touches"]} of {ZONE_LOOKBACK}</td>'
+            f'<td class="num r" data-label="Liquidity">\u20b9{r["traded_cr"]:.1f} Cr/day</td>'
+            f'<td data-label="Past signals">{history_cell(r)}</td>'
+            f'<td data-label="2 year chart">{sparkline(r)}</td></tr>')
+    return (
+        '<section class="bt"><h2>Watching: around the 200 EMA, no confirmation yet</h2>'
+        '<p class="lede">Price has touched or traded around the weekly 200 EMA. Wait for a bullish candle to close above it, '
+        'then buy above that candle\'s high. Closest to the EMA first.</p>'
+        '<div class="tw"><table><thead><tr><th>Stock</th><th class="r">Close</th><th class="r">200 EMA</th>'
+        '<th class="r">Close vs EMA</th><th class="r">Weeks near the EMA</th><th class="r">Liquidity</th>'
+        '<th>Past signals</th><th>2 year chart</th></tr></thead>'
+        f'<tbody>{body}</tbody></table></div></section>')
+
+
 def build_page(rows, meta, today, all_trades):
-    rows = sorted(rows, key=lambda r: (-r["score"], r["symbol"]))
+    watch_rows = [r for r in rows if r["setup"] == WATCH_SETUP]
+    rows = sorted([r for r in rows if r["setup"] != WATCH_SETUP], key=lambda r: (-r["score"], r["symbol"]))
     if rows:
         body = ('<div class="tw"><table><thead><tr><th>#</th><th>Stock</th><th class="r">Score</th>'
                 '<th class="r">Close</th><th class="r">Volume</th><th class="r">Vs Nifty 26w</th>'
@@ -806,7 +856,8 @@ def build_page(rows, meta, today, all_trades):
     html = PAGE
     for key, val in {
         "__WEEK__": week_end.strftime("%d %b %Y"), "__WHEN__": when, "__SCANNED__": f'{meta["scanned"]:,}',
-        "__PASSED__": f'{meta["passed"]:,}', "__N_EMA__": str(n_ema), "__N_ATH__": str(n_ath), "__BODY__": body, "__BACKTEST__": backtest_html(all_trades),
+        "__PASSED__": f'{meta["passed"]:,}', "__N_EMA__": str(n_ema), "__N_ATH__": str(n_ath), "__N_WATCH__": str(len(watch_rows)), "__WATCH__": watch_html(watch_rows), "__BODY__": body,
+        "__ZMIN__": str(ZONE_MIN_BARS), "__ZLOOK__": str(ZONE_LOOKBACK), "__WB__": f"{WATCH_BELOW * 100:.0f}", "__CM__": f"{CONF_MAX_ABOVE * 100:.0f}", "__BACKTEST__": backtest_html(all_trades),
         "__MINW__": str(MIN_WEEKS), "__MINRR__": f"{MIN_RR_RESISTANCE:g}", "__FALLRR__": f"{FALLBACK_RR:g}", "__TRIGW__": str(TRIGGER_WEEKS), "__LIQ__": f"{MIN_TRADED_VALUE / 1e7:.0f}", "__PRICE__": f"{MIN_PRICE:.0f}",
         "__DROPPED__": dropped,
     }.items():
@@ -818,6 +869,15 @@ def write_outputs(rows, meta, today, all_trades):
     os.makedirs(OUT_DIR, exist_ok=True)
     with open(os.path.join(OUT_DIR, "index.html"), "w", encoding="utf-8") as fh:
         fh.write(build_page(rows, meta, today, all_trades))
+    watch_rows = [r for r in rows if r["setup"] == WATCH_SETUP]
+    rows = [r for r in rows if r["setup"] != WATCH_SETUP]
+    wcols = ["symbol", "name", "close", "ema", "dist", "touches", "traded_cr"]
+    wt = pd.DataFrame(watch_rows, columns=wcols) if watch_rows else pd.DataFrame(columns=wcols)
+    wt["past_trades"] = [(r.get("hist") or {}).get("n") for r in watch_rows]
+    wt["past_avg_r"] = [(r.get("hist") or {}).get("avg_r") for r in watch_rows]
+    if len(wt):
+        wt = wt.reindex(wt["dist"].abs().sort_values().index)
+    wt.round(4).to_csv(os.path.join(OUT_DIR, "watching.csv"), index=False)
     cols = ["symbol", "name", "setup", "score", "close", "dist", "ema", "ath", "vol_ratio", "rs",
             "traded_cr", "signal_date", "trigger", "stop", "resistance", "target", "target_basis", "plan_rr",
             "t1", "t2", "risk_pct"]
@@ -848,7 +908,7 @@ def write_outputs(rows, meta, today, all_trades):
 # ---------------------------------------------------------------------
 def run_scan(universe, data, nifty_close, today):
     meta = {"scanned": len(universe), "no_data": 0, "short_history": 0, "stale": 0,
-            "penny": 0, "illiquid": 0, "no_setup": 0, "flagged": 0, "passed": 0}
+            "penny": 0, "illiquid": 0, "no_setup": 0, "flagged": 0, "watching": 0, "passed": 0}
     rows, all_trades = [], []
     for symbol, name in zip(universe["symbol"], universe["name"]):
         df = data.get(symbol)
@@ -857,17 +917,17 @@ def run_scan(universe, data, nifty_close, today):
             continue
         found, reason = analyze(symbol, name, df, nifty_close, today)
         meta[reason] = meta.get(reason, 0) + 1
-        if reason in ("no_setup", "flagged"):
+        if reason in ("no_setup", "flagged", "watching"):
             trades = history_trades(df, nifty_close)
             for t in trades:
                 t["symbol"] = symbol
             all_trades.extend(trades)
             stat = summarize(trades)
             for r in found:
-                if r["setup"] == EMA_SETUP:
+                if r["setup"] in (EMA_SETUP, WATCH_SETUP):
                     r["hist"] = stat
         rows.extend(found)
-    meta["passed"] = meta["no_setup"] + meta["flagged"]
+    meta["passed"] = meta["no_setup"] + meta["flagged"] + meta["watching"]
     return rows, meta, all_trades
 
 
